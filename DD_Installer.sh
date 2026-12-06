@@ -22,6 +22,7 @@ cat > /tmp/.DD << 'DD-INSTALL'
 # DD - Interactive dd command helper
 # Usage: ./DD
 
+echo
 echo "DD ~ Disk Duplicator <x> Disk Destroyer" | borderize
 echo
 
@@ -101,7 +102,7 @@ echo 'sudo bash /bin/.DD'>> /tmp/DD
 sudo mv -f /tmp/DD /bin/DD
 sudo chmod +x /bin/DD
 
-echo 'DD - Disk Duplicator <x> Disk Destroyer' > /tmp/.DD.inst
+echo 'DD ~ Disk Duplicator <x> Disk Destroyer' > /tmp/.DD.inst
 echo 'Was Installed - Start With Command: DD ' >> /tmp/.DD.inst
 cat /tmp/.DD.inst | borderize && rm /tmp/.DD.inst
 
