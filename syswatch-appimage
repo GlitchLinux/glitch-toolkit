@@ -1,7 +1,7 @@
 #!/bin/bash
 cd /tmp
 wget -O SysWatch-v0.1.2-x86-64.AppImage https://glitchlinux.wtf/FILES/GLITCH-SOFTWARE/syswatch-resourcemonitor/SysWatch-v0.1.2-x86-64.AppImage
-sudo cp SysWatch-v0.1.2-x86-64.AppImage /bin/SysWatch-v0.1.2-x86-64.AppImage
+sudo mv SysWatch-v0.1.2-x86-64.AppImage /bin/SysWatch-v0.1.2-x86-64.AppImage
 sudo chmod +x /bin/SysWatch-v0.1.2-x86-64.AppImage
 wget https://glitchlinux.wtf/FILES/GLITCH-SOFTWARE/syswatch-resourcemonitor/syswatch.png
 sudo mkdir -p /usr/share/pixmaps
@@ -25,10 +25,8 @@ echo
 echo 'SysWatch Resource Monitor Installed!' | borderize
 echo
 
-cd /bin	&& ./SysWatch-v0.1.2-x86-64.AppImage &
+cd /bin && xterm -e 'nohup /bin/SysWatch-v0.1.2-x86-64.AppImage' & exit
 
-counter 20 -l closing in
+counter 20 -l 'closing installer'
 
-sudo pkill xterm
-sudo pkill xfce4-terminal
-
+exit && exit
