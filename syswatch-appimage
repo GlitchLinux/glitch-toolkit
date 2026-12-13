@@ -1,0 +1,33 @@
+#!/bin/bash
+cd /tmp
+wget -O SysWatch-v0.1.2-x86-64.AppImage https://glitchlinux.wtf/FILES/GLITCH-SOFTWARE/syswatch-resourcemonitor/SysWatch-v0.1.2-x86-64.AppImage
+sudo cp SysWatch-v0.1.2-x86-64.AppImage /bin/SysWatch-v0.1.2-x86-64.AppImage
+sudo chmod +x /bin/SysWatch-v0.1.2-x86-64.AppImage
+wget https://glitchlinux.wtf/FILES/GLITCH-SOFTWARE/syswatch-resourcemonitor/syswatch.png
+sudo mkdir -p /usr/share/pixmaps
+sudo mv syswatch.png /usr/share/pixmaps/syswatch.png
+
+cat > /tmp/syswatch.desktop << 'SYSWATCH'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=SysWatch
+Exec=/bin/SysWatch-v0.1.2-x86-64.AppImage
+Icon=/usr/share/pixmaps/syswatch.png
+Terminal=false
+Categories=Utility;
+SYSWATCH
+
+sudi mv -f /tmp/syswatch.desktop /usr/share/applications/syswatch.desktop
+sudo chmod +x /usr/share/applications/syswatch.desktop
+
+echo 
+echo 'SysWatch Resource Monitor Installed!' | borderize
+echo
+
+counter 5
+
+cd /bin	&& ./SysWatch-v0.1.2-x86-64.AppImage &
+
+read -p ' '
+
