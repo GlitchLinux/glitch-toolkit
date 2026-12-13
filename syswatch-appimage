@@ -18,16 +18,17 @@ Terminal=false
 Categories=Utility;
 SYSWATCH
 
-sudi mv -f /tmp/syswatch.desktop /usr/share/applications/syswatch.desktop
+sudo mv -f /tmp/syswatch.desktop /usr/share/applications/syswatch.desktop
 sudo chmod +x /usr/share/applications/syswatch.desktop
 
-echo 
+echo
 echo 'SysWatch Resource Monitor Installed!' | borderize
 echo
 
-counter 5
-
 cd /bin	&& ./SysWatch-v0.1.2-x86-64.AppImage &
 
-read -p ' '
+counter 20 -l closing in
+
+sudo pkill xterm
+sudo pkill xfce4-terminal
 
