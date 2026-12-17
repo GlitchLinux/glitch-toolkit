@@ -1,0 +1,8 @@
+#!/bin/bash
+sudo rm -f /tmp/PMOS-VNC
+cat > /tmp/PMOS-VNC << 'PMOSVNC'
+#!/bin/bash
+vncviewer 192.168.0.112:5901
+PMOSVNC
+sudo chmod +x /tmp/PMOS-VNC
+cd /tmp && ./PMOS-VNC &
