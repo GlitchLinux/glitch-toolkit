@@ -11,7 +11,7 @@
 #
 set -u -o pipefail
 export LC_ALL=C.UTF-8
-umask 022ª
+umask 022
 
 VERSION=1.0
 PROG=squash-apps
