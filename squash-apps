@@ -1,0 +1,986 @@
+#!/usr/bin/env bash
+#
+# squash-apps - turn Debian/Ubuntu apps into drop-in .squashfs modules for live-boot
+#
+# Downloads each app's .deb (plus the dependencies |the target image lacks),
+# extracts them with full paths and packs $appname.squashfs. Place the result in
+# /live next to filesystem.squashfs and live-boot overlays it on / at boot.
+#
+#   squash-apps                        start the YAD GUI
+#   squash-apps --cli -o DIR APP...    build without a GUI (see --help)
+#
+set -u -o pipefail
+export LC_ALL=C.UTF-8
+umask 022ª
+
+VERSION=1.0
+PROG=squash-apps
+SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
+CONF_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/$PROG
+CACHE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/$PROG
+CONF=$CONF_DIR/settings.conf
+JOB=$CONF_DIR/job.list
+INDEX=$CACHE_DIR/index.psv
+HOST_ARCH=$(dpkg --print-architecture 2>/dev/null || echo amd64)
+
+# ---- settings (overridden by settings.conf, then by command line) -----------
+OUT_DIR=$HOME/squash-apps
+BASE=                 # empty = this running system, else squashfs or dpkg status file
+MODE=bundle           # bundle | shared | separate | none
+COMP=xz               # xz | zstd
+RECOMMENDS=no
+POSTINST=yes
+WORK_PARENT=/tmp
+
+WORK=
+
+die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+step() { printf '%s\n#%s\n' "$1" "$2"; }          # yad --progress protocol
+note() { printf '#%s\n' "$*"; }
+human() { numfmt --to=iec --suffix=B "${1:-0}"; }
+valid_pkg() { [[ $1 =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ ]]; }
+
+# Two-file awk scripts below use P=1/P=2 instead of NR==FNR, which misfires when the
+# first input is empty (an empty job, nothing ticked, no downloads).
+load_conf() {
+    [ -r "$CONF" ] || return 0
+    local k v
+    while IFS='=' read -r k v; do
+        case $k in
+            OUT_DIR|BASE|MODE|COMP|RECOMMENDS|POSTINST|WORK_PARENT) printf -v "$k" '%s' "$v" ;;
+        esac
+    done < "$CONF"
+}
+
+save_conf() {
+    mkdir -p "$CONF_DIR"
+    local k
+    for k in OUT_DIR BASE MODE COMP RECOMMENDS POSTINST WORK_PARENT; do
+        printf '%s=%s\n' "$k" "${!k}"
+    done > "$CONF"
+}
+
+make_work() {
+    WORK=$(mktemp -d "$WORK_PARENT/$PROG.XXXXXXXX") || die "cannot create a temp dir in $WORK_PARENT"
+    # shellcheck disable=SC2064  # expand now: only ever remove the dir made here
+    trap "rm -rf -- '$WORK'" EXIT
+    trap 'exit 130' INT TERM HUP PIPE     # PIPE: the progress window was closed
+    mkdir -p "$WORK"/{debs,plan,mods,aptcache/archives/partial}
+}
+
+need_tools() {
+    local t missing=()
+    for t in "$@"; do command -v "$t" >/dev/null || missing+=("$t"); done
+    [ ${#missing[@]} -eq 0 ] && return 0
+    local pkgs=${missing[*]}
+    pkgs=${pkgs//unsquashfs/squashfs-tools}; pkgs=${pkgs//mksquashfs/squashfs-tools}
+    die "missing tools: ${missing[*]}  ->  sudo apt install $(tr ' ' '\n' <<< "$pkgs" | sort -u | xargs)"
+}
+
+# =============================================================================
+#  PACKAGE INDEX
+#  name|version|section|download bytes|installed bytes|kind|description
+# =============================================================================
+build_index() {
+    mkdir -p "$CACHE_DIR"
+    if [ -s "$INDEX" ] && [ "$INDEX" -nt /var/lib/apt/lists ] && [ "$INDEX" -nt "$SELF" ]; then
+        return 0
+    fi
+    apt-cache dumpavail | awk -v host="$HOST_ARCH" '
+        function flush(   key, kind) {
+            if (p == "") return
+            key = (a == host || a == "all") ? p : p ":" a
+            sub(/^.*\//, "", s); if (s == "") s = "unknown"
+            kind = "app"
+            if (s ~ /^(libs|libdevel|oldlibs|doc|debug|kernel|introspection|localization|translations|perl|python|ruby|rust|haskell|golang|javascript|java|ocaml|php|lisp|gnu-r|gnustep|cli-mono|fonts|zope)$/) kind = "other"
+            if (p ~ /-(dev|dbg|dbgsym|doc|docs|data|common|l10n|i18n|locales?|headers|examples)$/ || p ~ /-(l10n|locale|i18n|lang)-/ || p ~ /^(lib[a-z0-9.+-]*[0-9]|gir1\.2-|python3?-|linux-(image|headers|modules))/) kind = "other"
+            if (t ~ /role::program/) kind = "app"
+            if (key != p) kind = "foreign"
+            gsub(/\|/, "/", d)
+            print key "|" v "|" s "|" z+0 "|" i*1024 "|" kind "|" d
+        }
+        /^Package: /        { p = $2 }
+        /^Architecture: /   { a = $2 }
+        /^Version: /        { v = $2 }
+        /^Section: /        { s = $2 }
+        /^Size: /           { z = $2 }
+        /^Installed-Size: / { i = $2 }
+        /^Description(-en)?: / { d = substr($0, index($0, ":") + 2) }
+        /^Tag: /            { t = $0; intag = 1; next }
+        intag && /^ /       { t = t $0; next }
+                            { intag = 0 }
+        /^$/                { flush(); p = a = v = s = d = t = ""; z = i = 0 }
+        END                 { flush() }
+    ' | sort -t'|' -k1,1 -u > "$INDEX.new" && mv "$INDEX.new" "$INDEX"
+    [ -s "$INDEX" ] || die "the apt package index is empty - run: sudo apt update"
+}
+
+# search_index WORDS KIND(app|all) SECTION(or All) SCOPE(name|desc)
+# All words must match. Best matches first: exact, prefix, name, description.
+search_index() {
+    awk -F'|' -v q="$1" -v kind="$2" -v sec="$3" -v scope="$4" '
+        BEGIN { n = split(tolower(q), w, /[ ,]+/); for (k in w) if (w[k] == "") delete w[k] }
+        kind == "app" && $6 != "app" { next }
+        sec != "All" && $3 != sec    { next }
+        {
+            name = $1; hay = (scope == "desc") ? tolower($1 " " $7) : $1
+            rank = 3
+            for (k = 1; k <= n; k++) if (k in w) {
+                if (!index(hay, w[k])) next
+                if (name == w[k]) r = 0; else if (index(name, w[k]) == 1) r = 1
+                else if (index(name, w[k])) r = 2; else r = 3
+                if (r < rank) rank = r
+            }
+            print rank "|" $0
+        }' "$INDEX" | sort -t'|' -k1,1n -k2,2 | cut -d'|' -f2-
+}
+
+# =============================================================================
+#  DEPENDENCY RESOLVER
+#  apt itself resolves every app against the TARGET system's dpkg status, so the
+#  answer honours versions, alternatives, Provides and Conflicts.
+# =============================================================================
+BASE_STATUS=/var/lib/dpkg/status
+BASE_NAME="this system"
+
+prepare_base() {
+    if [ -n "$BASE" ]; then
+        [ -r "$BASE" ] || die "cannot read target image: $BASE"
+        BASE_NAME=$(basename "$BASE")
+        if [ "$(head -c4 "$BASE")" = hsqs ]; then
+            local d=$WORK/base
+            unsquashfs -q -n -no-xattrs -f -d "$d" "$BASE" \
+                var/lib/dpkg/status usr/lib/os-release etc/os-release >/dev/null 2>&1
+            [ -s "$d/var/lib/dpkg/status" ] || die "$BASE has no /var/lib/dpkg/status - is it a Debian/Ubuntu root image?"
+            BASE_STATUS=$d/var/lib/dpkg/status
+            local there here
+            there=$(sed -n 's/^VERSION_CODENAME=//p' "$d/usr/lib/os-release" 2>/dev/null | tr -d '"')
+            here=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release | tr -d '"')
+            if [ -n "$there" ] && [ "$there" != "$here" ]; then
+                note "WARNING: target image is '$there' but this machine's apt sources are '$here'."
+                note "         Packages come from '$here' and may not run on the target."
+            fi
+        else
+            grep -q -m1 '^Package: ' "$BASE" || die "$BASE is neither a squashfs image nor a dpkg status file"
+            BASE_STATUS=$BASE
+        fi
+    fi
+    local arch
+    arch=$(awk '/^Package: /{p=$2} p=="dpkg" && /^Architecture: /{print $2; exit}' "$BASE_STATUS")
+    [ -z "$arch" ] || [ "$arch" = "$HOST_ARCH" ] || die "target image is $arch, this machine is $HOST_ARCH"
+
+    APT_OPTS=(
+        -o "Dir::State::status=$BASE_STATUS"
+        -o "Dir::State::extended_states=$WORK/extended_states"
+        -o "Dir::Cache=$WORK/aptcache"
+        -o Debug::NoLocking=true
+        -o "APT::Install-Recommends=$([ "$RECOMMENDS" = yes ] && echo true || echo false)"
+        -o APT::Install-Suggests=false
+    )
+    [ "$(id -u)" -ne 0 ] || APT_OPTS+=(-o APT::Sandbox::User=root)
+}
+
+# Writes plan/APP: role|package|old version|new version|arch
+#   role: app, dep, upgrade (base has another version), remove (conflict)
+resolve_app() {
+    local app=$1 raw=$WORK/plan/$1.raw plan=$WORK/plan/$1
+    if ! valid_pkg "$app"; then echo "not a valid package name" > "$plan.err"; return 1; fi
+    # Exact name only: apt would otherwise treat + . as part of a regex, or "vim-" as "remove vim"
+    if ! awk -F'|' -v a="$app" '$1 == a {f = 1; exit} END {exit !f}' "$INDEX"; then
+        echo "no such package in the apt index" > "$plan.err"; return 1
+    fi
+    if ! apt-get "${APT_OPTS[@]}" -s -qq --reinstall install "$app" > "$raw" 2>&1; then
+        { grep -E '^ .*(Depends|Conflicts|Breaks|PreDepends)' "$raw" || grep '^E:' "$raw"; } |
+            head -3 | sed 's/^ *//' | paste -sd';' > "$plan.err"
+        return 1
+    fi
+    sed -nE \
+        -e 's/^Inst ([^ ]+) \[([^]]*)\] \(([^ ]+) .*\[([^]]+)\]\).*/\1|\2|\3|\4/p;t' \
+        -e 's/^Inst ([^ ]+) \(([^ ]+) .*\[([^]]+)\]\).*/\1||\2|\3/p;t' \
+        -e 's/^Remv ([^ ]+) \[([^]]*)\].*/\1|\2||-/p' "$raw" |
+    awk -F'|' -v app="$app" '{
+        if ($4 == "-")                    role = "remove"
+        else if ($1 == app)               role = "app"
+        else if ($2 != "" && $2 != $3)    role = "upgrade"
+        else                              role = "dep"
+        print role "|" $0 }' > "$plan"
+    grep -q '^app|' "$plan" || { echo "package has no downloadable version" > "$plan.err"; return 1; }
+}
+
+# One line of human-readable warnings for an app's plan
+plan_notes() {
+    awk -F'|' -v mode="$MODE" -v base="$BASE_NAME" '
+        function add(s) { out = out (out ? "; " : "") s }
+        $1 == "app" && $4 ~ /snap/  { snap = 1 }
+        $1 == "app" && $3 != ""     { have = 1; if ($3 != $4) up = up " " $2 }
+        $1 == "upgrade"             { up = up " " $2 }
+        $1 == "remove"              { rm = rm " " $2 }
+        $1 == "dep" || $1 == "upgrade" { miss = miss " " $2 }
+        END {
+            if (snap) add("snap stub: this .deb holds no app")
+            if (have) add("already in " base)
+            if (rm)   add("CONFLICTS with base:" rm)
+            if (up)   add("replaces base version of:" up)
+            if (mode == "none" && miss) add("NOT included, needed:" miss)
+            print out }' "$WORK/plan/$1"
+}
+
+resolve_all() {   # START END APP...
+    local a=$1 b=$2 i=0 app; shift 2
+    for app in "$@"; do
+        step $((a + (b - a) * i / $#)) "Resolving $app"
+        resolve_app "$app" || note "  $app: $(cat "$WORK/plan/$app.err" 2>/dev/null)"
+        i=$((i + 1))
+    done
+}
+
+# =============================================================================
+#  BUILDER
+# =============================================================================
+# plan_modules APP... -> mods/NAME.list (order|role|pkg|old|new|arch)
+plan_modules() {
+    local app f
+    local shared=
+    local all=$WORK/all.plan
+    : > "$all"
+    if [ "$MODE" = shared ]; then
+        # Dependencies needed by two or more apps go to one module, named after its
+        # contents so a later job never overwrites one that earlier apps rely on.
+        for app in "$@"; do awk -F'|' '$1 == "dep" || $1 == "upgrade"' "$WORK/plan/$app"; done |
+            sort | uniq -d > "$WORK/shared.set"
+        # An app picked by the user keeps its own module
+        printf '%s\n' "$@" | awk -F'|' 'P == 1 {s[$1]; next} !($2 in s)' P=1 - P=2 "$WORK/shared.set" > "$WORK/shared.tmp"
+        mv "$WORK/shared.tmp" "$WORK/shared.set"
+        [ -s "$WORK/shared.set" ] && shared=shared-deps-$(md5sum < "$WORK/shared.set" | cut -c1-8)
+    fi
+    for app in "$@"; do
+        f=$WORK/plan/$app
+        awk -F'|' '$1 != "remove" {printf "%03d|%s\n", NR, $0}' "$f" > "$WORK/plan/$app.num"
+        case $MODE in
+            none)     grep '|app|' "$WORK/plan/$app.num" > "$WORK/mods/$app.list" ;;
+            separate) while IFS= read -r f; do
+                          printf '%s\n' "$f" > "$WORK/mods/$(cut -d'|' -f3 <<< "$f" | tr ':' '_').list"
+                      done < "$WORK/plan/$app.num" ;;
+            shared)   if [ -n "$shared" ]; then
+                          awk -F'|' 'P == 1 {s[$2 "|" $4]; next} !(($3 "|" $5) in s)' \
+                              P=1 "$WORK/shared.set" P=2 "$WORK/plan/$app.num" > "$WORK/mods/$app.list"
+                          awk -F'|' 'P == 1 {s[$2 "|" $4]; next} (($3 "|" $5) in s)' \
+                              P=1 "$WORK/shared.set" P=2 "$WORK/plan/$app.num" >> "$WORK/shared.num"
+                      else
+                          cp "$WORK/plan/$app.num" "$WORK/mods/$app.list"
+                      fi ;;
+            *)        cp "$WORK/plan/$app.num" "$WORK/mods/$app.list" ;;
+        esac
+    done
+    [ -z "$shared" ] || sort -t'|' -k3,3 -u "$WORK/shared.num" | sort > "$WORK/mods/$shared.list"
+    cat "$WORK"/mods/*.list | cut -d'|' -f3,5,6 | sort -u > "$all"   # pkg|version|arch
+}
+
+# download_all START END: fetch every unique .deb (apt verifies the hashes)
+download_all() {
+    local a=$1 b=$2 total done_=0 i specs=() spec
+    mapfile -t specs < <(awk -F'|' '{print $1 "=" $2}' "$WORK/all.plan")
+    total=${#specs[@]}
+    for ((i = 0; i < total; i += 15)); do
+        step $((a + (b - a) * done_ / total)) "Downloading packages $((i + 1))-$((i + 15 < total ? i + 15 : total)) of $total"
+        if ! (cd "$WORK/debs" && apt-get "${APT_OPTS[@]}" -qq download "${specs[@]:i:15}") > "$WORK/dl.log" 2>&1; then
+            # One bad package must not sink the batch
+            for spec in "${specs[@]:i:15}"; do
+                (cd "$WORK/debs" && apt-get "${APT_OPTS[@]}" -qq download "$spec") > "$WORK/dl.log" 2>&1 ||
+                    note "  download failed: $spec ($(grep -m1 '^E:' "$WORK/dl.log"))"
+            done
+        fi
+        done_=$((i + 15 < total ? i + 15 : total))
+    done
+    : > "$WORK/debs.map"
+    local d
+    for d in "$WORK"/debs/*.deb; do
+        [ -e "$d" ] || continue
+        printf '%s|%s\n' "$(dpkg-deb -f "$d" Package Version Architecture | sed 's/^[^:]*: //' | paste -sd'|')" "$d"
+    done > "$WORK/debs.map"
+}
+
+# Runs under fakeroot (or as root) so files keep the owners recorded in the .deb.
+# pack LISTFILE STAGE OUT COMP POSTINST USRMERGE
+pack() {
+    set -e
+    local list=$1 stage=$2 out=$3 comp=$4 postinst=$5 usrmerge=$6
+    local n pkg old new deb d f ctl hooks=$2/usr/lib/$PROG
+    mkdir -p "$stage"
+    chmod 755 "$stage"     # this becomes the mode of / when the module is the top layer
+    while IFS="|" read -r n _ pkg old new _ deb; do
+        dpkg-deb -x "$deb" "$stage"
+        # Maintainer script: kept only if it does something a file copy cannot, and
+        # only for packages the base has not already configured.
+        if [ "$postinst" = yes ] && [ -z "$old" ]; then
+            ctl=$(dpkg-deb --ctrl-tarfile "$deb" | tar -xO ./postinst 2>/dev/null || true)
+            if grep -qE "$POSTINST_RE" <<< "$ctl"; then
+                pkg=${pkg%%:*}; d=$hooks/postinst/$n-$pkg
+                mkdir -p "$d"
+                printf '%s\n' "$ctl" > "$d/$pkg.postinst"
+                chmod 755 "$d/$pkg.postinst"
+                # debconf picks these up by itself when they sit next to the script
+                for f in templates config; do
+                    if dpkg-deb --ctrl-tarfile "$deb" | tar -xO "./$f" > "$d/$pkg.$f" 2>/dev/null; then
+                        [ $f = templates ] || chmod 755 "$d/$pkg.$f"
+                    else
+                        rm -f "$d/$pkg.$f"
+                    fi
+                done
+            fi
+        fi
+    done < "$list"
+
+    # /bin, /sbin and /lib* are symlinks into /usr on current systems. A real /lib
+    # directory in a module would cover that symlink and kill the whole system.
+    if [ "$usrmerge" = yes ]; then
+        for d in bin sbin lib lib32 lib64 libx32 libo32; do
+            if [ -d "$stage/$d" ] && [ ! -L "$stage/$d" ]; then
+                mkdir -p "$stage/usr/$d"
+                cp -al --remove-destination "$stage/$d/." "$stage/usr/$d/"
+                rm -rf "${stage:?}/$d"
+            fi
+        done
+    fi
+    # Same story for these runtime symlinks
+    for d in var/run var/lock; do
+        [ -L "$stage/$d" ] || rm -rf "${stage:?}/$d"
+    done
+
+    write_hooks "$stage" "$list"
+
+    local args=(-noappend -no-progress -quiet -b 1M -no-xattrs)
+    if [ "$comp" = zstd ]; then
+        args+=(-comp zstd -Xcompression-level 22)
+    else
+        args+=(-comp xz -Xdict-size 100%)
+        case $HOST_ARCH in
+            amd64|i386) args+=(-Xbcj x86) ;;
+            armhf|armel) args+=(-Xbcj "arm,armthumb") ;;
+        esac
+    fi
+    mksquashfs "$stage" "$out" "${args[@]}"
+}
+
+POSTINST_RE='update-alternatives|adduser|addgroup|useradd|groupadd|setcap|dpkg-statoverride|deb-systemd-helper|update-rc\.d'
+
+# Nothing gets "installed" on the live system, so the steps dpkg triggers would do
+# (schema compilation, ldconfig, mime cache...) run once per boot instead.
+# need/* markers say which ones are required; they merge across modules.
+write_hooks() {
+    local stage=$1 list=$2 h=$1/usr/lib/$PROG
+    local units=$stage/usr/lib/systemd/system wants=$stage/etc/systemd/system
+    mkdir -p "$h/need" "$h/packages"
+    any() { compgen -G "$1" >/dev/null; }
+    any "$stage/usr/lib/*/*.so*"  || any "$stage/etc/ld.so.conf.d/*" && : > "$h/need/ldconfig"
+    [ -d "$stage/usr/share/glib-2.0/schemas" ]      && : > "$h/need/schemas"
+    [ -d "$stage/usr/share/applications" ]          && : > "$h/need/desktop"
+    [ -d "$stage/usr/share/mime/packages" ]         && : > "$h/need/mime"
+    [ -d "$stage/usr/share/icons/hicolor" ]         && : > "$h/need/icons"
+    any "$stage/usr/lib/*/gdk-pixbuf-2.0/*/loaders" && : > "$h/need/pixbuf"
+    any "$stage/usr/lib/*/gio/modules"              && : > "$h/need/gio"
+    any "$stage/usr/lib/*/gtk-3.0/*/immodules"      && : > "$h/need/immodules"
+    [ -d "$stage/usr/lib/sysusers.d" ]              && : > "$h/need/sysusers"
+    [ -d "$stage/usr/lib/tmpfiles.d" ]              && : > "$h/need/tmpfiles"
+    [ -d "$stage/usr/lib/udev/rules.d" ]            && : > "$h/need/udev"
+    local pkg new
+    while IFS="|" read -r n _ pkg old new _ deb; do
+        echo "$new" > "$h/packages/$pkg"
+    done < "$list"
+
+    cat > "$h/boot-triggers" <<'HOOK'
+#!/bin/sh
+# Installed by squash-apps: does at boot what dpkg triggers do at install time.
+need() { [ -e "/usr/lib/squash-apps/need/$1" ]; }
+first() { for f in "$@"; do [ -x "$f" ] && { echo "$f"; return 0; }; done; return 1; }
+need ldconfig  && ldconfig
+need sysusers  && systemd-sysusers
+need tmpfiles  && systemd-tmpfiles --create
+need schemas   && b=$(first /usr/bin/glib-compile-schemas /usr/lib/*/glib-2.0/glib-compile-schemas) && "$b" /usr/share/glib-2.0/schemas
+need gio       && b=$(first /usr/bin/gio-querymodules /usr/lib/*/glib-2.0/gio-querymodules) && for d in /usr/lib/*/gio/modules; do "$b" "$d"; done
+need pixbuf    && b=$(first /usr/lib/*/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders) && "$b" --update-cache
+need immodules && b=$(first /usr/lib/*/libgtk-3-0*/gtk-query-immodules-3.0) && "$b" --update-cache
+need desktop   && command -v update-desktop-database >/dev/null && update-desktop-database -q
+need mime      && command -v update-mime-database >/dev/null && update-mime-database /usr/share/mime
+need icons     && b=$(first /usr/bin/gtk-update-icon-cache /usr/sbin/update-icon-caches) && case $b in
+    *update-icon-caches) "$b" /usr/share/icons/hicolor ;;
+    *) "$b" -q -t -f /usr/share/icons/hicolor ;;
+esac
+need udev      && command -v udevadm >/dev/null && udevadm control --reload
+exit 0
+HOOK
+    cat > "$h/boot-postinst" <<'HOOK'
+#!/bin/sh
+# Installed by squash-apps: runs the maintainer scripts that matter
+# (alternatives, users, capabilities, services). Best effort.
+# Disable for one boot with the kernel parameter squashapps.nopostinst
+grep -qw squashapps.nopostinst /proc/cmdline 2>/dev/null && exit 0
+export DEBIAN_FRONTEND=noninteractive DEBCONF_NONINTERACTIVE_SEEN=true
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+seen=" "
+for s in /usr/lib/squash-apps/postinst/*/*.postinst; do
+    [ -x "$s" ] || continue
+    pkg=${s##*/}; pkg=${pkg%.postinst}
+    case $seen in *" $pkg "*) continue ;; esac
+    seen="$seen$pkg "
+    DPKG_MAINTSCRIPT_PACKAGE=$pkg DPKG_MAINTSCRIPT_NAME=postinst \
+        timeout 60 "$s" configure "" </dev/null || echo "postinst of $pkg failed ($?)"
+done
+exit 0
+HOOK
+    chmod 755 "$h/boot-triggers" "$h/boot-postinst"
+    mkdir -p "$units" "$wants/sysinit.target.wants"
+    cat > "$units/squash-apps-triggers.service" <<'UNIT'
+[Unit]
+Description=Register apps from squash-apps modules
+DefaultDependencies=no
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/squash-apps/boot-triggers
+TimeoutStartSec=90
+
+[Install]
+WantedBy=sysinit.target
+UNIT
+    ln -sf /usr/lib/systemd/system/squash-apps-triggers.service "$wants/sysinit.target.wants/"
+    if [ -d "$h/postinst" ]; then
+        mkdir -p "$wants/multi-user.target.wants"
+        cat > "$units/squash-apps-postinst.service" <<'UNIT'
+[Unit]
+Description=Configure apps from squash-apps modules
+After=basic.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/squash-apps/boot-postinst
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+        ln -sf /usr/lib/systemd/system/squash-apps-postinst.service "$wants/multi-user.target.wants/"
+    fi
+    return 0
+}
+
+target_is_usrmerged() {
+    if [ -n "$BASE" ] && [ "$(head -c4 "$BASE")" = hsqs ]; then
+        unsquashfs -lls "$BASE" lib 2>/dev/null | grep -qE '^l.* squashfs-root/lib ->' && echo yes || echo no
+    else
+        [ -L /lib ] && echo yes || echo no
+    fi
+}
+
+result() { printf '%s|%s|%s|%s|%s\n' "$@" >> "$WORK/results"; }   # status|module|size|packages|notes
+
+build_job() {     # APP...
+    local ok=() app
+    : > "$WORK/results"
+    prepare_base
+    note "Target: $BASE_NAME   Mode: $MODE   Compression: $COMP"
+    resolve_all 0 10 "$@"
+    for app in "$@"; do
+        if [ -s "$WORK/plan/$app.err" ]; then
+            result FAILED "$app" 0 0 "$(tr '|' '/' < "$WORK/plan/$app.err")"
+        else
+            ok+=("$app")
+        fi
+    done
+    [ ${#ok[@]} -gt 0 ] || { step 100 "Nothing to build"; return 1; }
+
+    plan_modules "${ok[@]}"
+
+    # Space: all .debs, plus the largest module unpacked, plus its image
+    local need avail
+    need=$(awk -F'|' 'FILENAME == ARGV[1] {dl[$1] = $4; in_[$1] = $5; next}
+                      FILENAME == ARGV[2] {sum += dl[$1]; next}
+                      {m[FILENAME] += in_[$3]; if (m[FILENAME] > max) max = m[FILENAME]}
+                      END {printf "%d", sum + max * 1.5}' "$INDEX" "$WORK/all.plan" "$WORK"/mods/*.list)
+    avail=$(($(stat -f -c '%a * %S' "$WORK")))
+    note "Temp space: about $(human "$need") needed, $(human "$avail") free in $WORK_PARENT"
+    if [ "$need" -gt "$avail" ]; then
+        for app in "${ok[@]}"; do result FAILED "$app" 0 0 "not enough temp space in $WORK_PARENT"; done
+        step 100 "Not enough temp space"; return 1
+    fi
+
+    download_all 10 45
+
+    local usrmerge runner=() list name file prefix size n total i=0 notes
+    usrmerge=$(target_is_usrmerged)
+    [ "$(id -u)" -eq 0 ] || runner=(fakeroot --)
+    total=$(find "$WORK/mods" -name '*.list' | wc -l)
+    for list in "$WORK"/mods/*.list; do
+        name=$(basename "$list" .list)
+        n=$(wc -l < "$list")
+        step $((45 + 54 * i / total)) "Packing $name ($n packages, $((i + 1)) of $total)"
+        i=$((i + 1))
+        notes=
+        [ -e "$WORK/plan/$name" ] && notes=$(plan_notes "$name")
+
+        # Attach the .deb path to every line; anything missing fails this module only
+        if ! awk -F'|' 'P == 1 {f[$1 "|" $2 "|" $3] = $4; next}
+                { p = $3; sub(/:.*/, "", p); k = p "|" $5 "|" $6
+                  if (!(k in f)) { print $3 > "/dev/stderr"; bad = 1; next }
+                  print $0 "|" f[k] } END {exit bad}' \
+                P=1 "$WORK/debs.map" P=2 "$list" > "$list.debs" 2> "$list.missing"; then
+            result FAILED "$name" 0 "$n" "download failed: $(paste -sd' ' "$list.missing")"
+            continue
+        fi
+
+        # live-boot stacks modules in name order, last on top. A module that replaces
+        # base files therefore has to sort after filesystem.squashfs.
+        prefix=
+        if awk -F'|' '$4 != "" && $4 != $5 {f = 1} END {exit !f}' "$list" && [[ $name < filesystem.squashfs ]]; then
+            prefix=zz-
+            notes="${notes:+$notes; }named zz- so it loads above filesystem.squashfs"
+        fi
+        file=$prefix$name.squashfs
+
+        if ! "${runner[@]}" "$SELF" __pack "$list.debs" "$WORK/stage" "$WORK/$file" "$COMP" "$POSTINST" "$usrmerge" > "$WORK/pack.log" 2>&1; then
+            result FAILED "$name" 0 "$n" "packing failed: $(tail -1 "$WORK/pack.log" | tr '|' '/')"
+        elif ! { cp "$WORK/$file" "$OUT_DIR/.$file.part" && mv -f "$OUT_DIR/.$file.part" "$OUT_DIR/$file"; } 2> "$WORK/pack.log"; then
+            rm -f "$OUT_DIR/.$file.part"
+            result FAILED "$name" 0 "$n" "cannot write to $OUT_DIR: $(tail -1 "$WORK/pack.log" | tr '|' '/')"
+        else
+            size=$(stat -c %s "$OUT_DIR/$file")
+            note "  $file  $(human "$size")"
+            case $notes in
+                *CONFLICTS*|*"NOT included"*|*"snap stub"*) result WARNING "$file" "$size" "$n" "$notes" ;;
+                *) result OK "$file" "$size" "$n" "$notes" ;;
+            esac
+        fi
+        rm -rf "$WORK/stage" "${WORK:?}/$file"
+    done
+    check_out_dir
+    write_report
+    step 100 "Done"
+    ! grep -q '^FAILED' "$WORK/results"
+}
+
+# Problems that depend on everything in the folder, not only on this job
+check_out_dir() {
+    local len=0 f
+    for f in "$OUT_DIR"/*.squashfs; do
+        [ -e "$f" ] || continue
+        f=${f##*/}; len=$((len + ${#f} + 18))     # ":/run/live/rootfs/NAME"
+    done
+    # The kernel takes at most one 4096-byte page of mount options
+    [ "$len" -le 3800 ] || result WARNING "(all modules)" 0 0 \
+        "too many modules in $OUT_DIR for one overlay mount: the live system may not boot. Use bundle or shared mode"
+    f=$OUT_DIR/filesystem.module
+    [ ! -e "$f" ] || result WARNING "filesystem.module" 0 0 \
+        "this file exists, so live-boot loads only the images listed in it: add the new modules"
+}
+
+write_report() {
+    local f=$OUT_DIR/$PROG-report.txt list
+    {
+        echo "=== $(date '+%F %T')  target: $BASE_NAME  mode: $MODE  compression: $COMP"
+        awk -F'|' '{printf "%-8s %-40s %12s bytes  %s\n", $1, $2, $3, $5}' "$WORK/results"
+        for list in "$WORK"/mods/*.list; do
+            echo; echo "[$(basename "$list" .list)]"
+            awk -F'|' '{printf "  %-8s %-36s %s%s\n", $2, $3, $5, ($4 != "" && $4 != $5 ? "  (base has " $4 ")" : "")}' "$list"
+        done
+        echo
+    } >> "$f" 2>/dev/null
+}
+
+check_out_writable() {
+    mkdir -p "$OUT_DIR" 2>/dev/null
+    [ -d "$OUT_DIR" ] && [ -w "$OUT_DIR" ]
+}
+
+# =============================================================================
+#  GUI
+# =============================================================================
+TITLE="Squash Apps"
+HL_BACK='#2e7d32'; HL_FORE='#ffffff'      # rows already in the job
+WARN_BACK='#b26a00'; FAIL_BACK='#b3261e'
+
+y() { yad --title="$TITLE" --window-icon=package-x-generic --center "$@" 2>/dev/null; }
+esc() { sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' <<< "$1"; }
+gui_error() { y --width=480 --image=dialog-error --text="$(esc "$1")" --button="OK:0"; }
+
+job_apps() { [ -f "$JOB" ] && cat "$JOB"; }
+job_add() {      # names on stdin
+    mkdir -p "$CONF_DIR"
+    { job_apps; cat; } | awk 'NF && !s[$1]++ {print $1}' > "$JOB.new" && mv "$JOB.new" "$JOB"
+}
+job_remove() {   # names on stdin
+    mkdir -p "$CONF_DIR"; touch "$JOB"
+    awk 'P == 1 {d[$1]; next} !($1 in d)' P=1 - P=2 "$JOB" > "$JOB.new" && mv "$JOB.new" "$JOB"
+}
+
+gui_details() {  # called by a double-click with the row's columns
+    local a pkg=
+    for a in "$@"; do case $a in TRUE|FALSE|true|false|'') ;; *) pkg=$a; break ;; esac; done
+    valid_pkg "$pkg" || exit 0
+    { apt-cache show --no-all-versions "$pkg"; echo; echo "--- Direct dependencies"; apt-cache depends "$pkg"; } 2>&1 |
+        y --text-info --wrap --width=760 --height=560 --title="$pkg" --button="Close:0"
+}
+
+S_WORDS=; S_KIND="Apps only"; S_SECTION=All; S_SCOPE="Name and description"
+gui_search() {
+    local out rc sections kinds scopes
+    while :; do
+        sections=$(cut -d'|' -f3 "$INDEX" | sort -u | paste -sd'!')
+        sections="All!$sections"
+        sections=$(sed "s/\(^\|!\)$S_SECTION\(!\|$\)/\1^$S_SECTION\2/" <<< "$sections")
+        kinds="Apps only!Everything (also libraries, docs, dev)"; [ "$S_KIND" = "Apps only" ] && kinds="^$kinds" || kinds="${kinds/!/!^}"
+        scopes="Name and description!Name only"; [ "$S_SCOPE" = "Name only" ] && scopes="${scopes/!/!^}" || scopes="^$scopes"
+        out=$(y --form --width=520 --separator='|' \
+            --text="Search $(wc -l < "$INDEX") packages. Leave the words empty to browse a section." \
+            --field="Search words" "$S_WORDS" \
+            --field="Show:CB" "$kinds" \
+            --field="Section:CB" "$sections" \
+            --field="Match in:CB" "$scopes" \
+            --button="Back:1" --button="Search:0") || return 0
+        IFS='|' read -r S_WORDS S_KIND S_SECTION S_SCOPE _ <<< "$out"
+        gui_results; rc=$?
+        [ $rc -eq 2 ] || return 0
+    done
+}
+
+gui_results() {  # returns 2 for "search again"
+    local dir rows shown out rc kind=all scope=desc total limit=4000 text
+    [ "$S_KIND" = "Apps only" ] && kind=app
+    [ "$S_SCOPE" = "Name only" ] && scope=name
+    dir=$(mktemp -d "$WORK_PARENT/$PROG-ui.XXXXXX") || return 0
+    rows=$dir/rows; shown=$dir/shown
+    search_index "$S_WORDS" "$kind" "$S_SECTION" "$scope" > "$rows"
+    total=$(wc -l < "$rows")
+    if [ "$total" -eq 0 ]; then
+        rm -rf "$dir"; gui_error "Nothing matches \"$S_WORDS\"."; return 2
+    fi
+    text="$total matches. Tick the apps to squash, click a column header to sort, double-click a row for details."
+    if [ "$total" -gt "$limit" ]; then
+        head -n "$limit" "$rows" > "$rows.cut"; mv "$rows.cut" "$rows"
+        text="Showing the first $limit of $total matches - narrow the search to see the rest."
+    fi
+    cut -d'|' -f1 "$rows" > "$shown"
+    out=$(job_apps | awk -F'|' -v b="$HL_BACK" -v f="$HL_FORE" '
+            P == 1 {j[$1]; next}
+            { on = ($1 in j)
+              print (on ? "TRUE" : "FALSE"); print $1; print $2; print $3; print $4; print $5
+              print ($7 == "" ? "-" : $7); print (on ? b : ""); print (on ? f : "") }' P=1 - P=2 "$rows" |
+        y --list --checklist --no-markup --width=1080 --height=640 --separator='|' --search-column=2 \
+            --text="$text" --print-column=2 \
+            --column="" --column="Package" --column="Version" --column="Section" \
+            --column="Download:SZ" --column="Installed:SZ" --column="Description" \
+            --column="@back@" --column="@fore@" \
+            --expand-column=7 \
+            --dclick-action="'$SELF' __details" \
+            --button="Cancel:1" --button="Save and search again:2" --button="Save to job:0")
+    rc=$?
+    if [ $rc -eq 0 ] || [ $rc -eq 2 ]; then
+        # Shown but unticked = leaves the job; hidden rows are untouched
+        cut -d'|' -f1 <<< "$out" | awk NF > "$dir/ticked"
+        awk 'P == 1 {t[$1]; next} !($1 in t)' P=1 "$dir/ticked" P=2 "$shown" | job_remove
+        job_add < "$dir/ticked"
+    fi
+    rm -rf "$dir"
+    [ $rc -eq 2 ] && return 2
+    return 0
+}
+
+gui_paste() {
+    local out bad
+    out=$(y --text-info --editable --wrap --width=520 --height=400 \
+        --text="Type or paste package names, separated by spaces, commas or new lines." \
+        --button="Cancel:1" --button="Add to job:0" </dev/null) || return 0
+    out=$(tr ' ,;\t' '\n\n\n\n' <<< "$out" | awk NF | sort -u)
+    [ -n "$out" ] || return 0
+    awk -F'|' 'P == 1 {i[$1]; next} $1 in i' P=1 "$INDEX" P=2 - <<< "$out" | job_add
+    bad=$(awk -F'|' 'P == 1 {i[$1]; next} !($1 in i)' P=1 "$INDEX" P=2 - <<< "$out" | paste -sd' ')
+    [ -z "$bad" ] || gui_error "Not in the package index, skipped: $bad"
+}
+
+pick() { local cur=$1 o out=; shift; for o in "$@"; do [ "$o" = "$cur" ] && o="^$o"; out+="${out:+!}$o"; done; printf '%s' "$out"; }
+declare -A MODE_TEXT=(
+    [bundle]="One file per app, dependencies inside"
+    [shared]="One file per app, common dependencies in a shared file"
+    [separate]="One file per package"
+    [none]="App only, no dependencies"
+)
+declare -A COMP_TEXT=([xz]="xz (smallest)" [zstd]="zstd level 22 (starts faster)")
+
+gui_settings() {
+    local out m c k
+    while :; do
+        out=$(y --form --width=680 --separator='|' \
+            --text="The target image decides which dependencies are missing. Pick the live system's own filesystem.squashfs for an exact answer; leave it empty to compare with this running system." \
+            --field="Save modules in:CDIR" "$OUT_DIR" \
+            --field="Target filesystem.squashfs:SFL" "$BASE" \
+            --field="Packing:CB" "$(pick "${MODE_TEXT[$MODE]}" "${MODE_TEXT[bundle]}" "${MODE_TEXT[shared]}" "${MODE_TEXT[separate]}" "${MODE_TEXT[none]}")" \
+            --field="Compression:CB" "$(pick "${COMP_TEXT[$COMP]}" "${COMP_TEXT[xz]}" "${COMP_TEXT[zstd]}")" \
+            --field="Include recommended packages:CHK" "$([ "$RECOMMENDS" = yes ] && echo TRUE || echo FALSE)" \
+            --field="Run setup scripts at boot (alternatives, users, services):CHK" "$([ "$POSTINST" = yes ] && echo TRUE || echo FALSE)" \
+            --field="Temp folder:DIR" "$WORK_PARENT" \
+            --button="Cancel:1" --button="Save:0") || return 0
+        local o b t r p
+        IFS='|' read -r o b m c r p t _ <<< "$out"
+        if [ -n "$b" ] && [ ! -f "$b" ]; then gui_error "Target image not found: $b"; continue; fi
+        o=${o/#\~/$HOME}
+        if [ -n "$o" ] && [[ $o != /* ]]; then gui_error "The save folder must be a full path: $o"; continue; fi
+        OUT_DIR=${o:-$OUT_DIR}; BASE=$b; WORK_PARENT=${t:-/tmp}
+        for k in "${!MODE_TEXT[@]}"; do [ "${MODE_TEXT[$k]}" = "$m" ] && MODE=$k; done
+        for k in "${!COMP_TEXT[@]}"; do [ "${COMP_TEXT[$k]}" = "$c" ] && COMP=$k; done
+        [ "$r" = TRUE ] && RECOMMENDS=yes || RECOMMENDS=no
+        [ "$p" = TRUE ] && POSTINST=yes || POSTINST=no
+        save_conf
+        return 0
+    done
+}
+
+# Runs "squash-apps ACTION" in its own process group behind a progress window, so
+# Cancel stops apt and mksquashfs too. Returns 1 on cancel.
+run_with_progress() {    # TEXT RESULTFILE ACTION
+    local fifo pid rc
+    fifo=$(mktemp -u "$2.fifo.XXXXXX"); mkfifo "$fifo" || return 1
+    setsid "$SELF" "$3" "$2" > "$fifo" 2>&1 &
+    pid=$!
+    y --progress --width=680 --height=380 --text="$1" --percentage=0 --enable-log="Log" --log-expanded \
+        --log-height=240 --auto-close --button="Cancel:1" < "$fifo"
+    rc=$?
+    if [ $rc -ne 0 ]; then kill -TERM -- "-$pid" 2>/dev/null; fi
+    wait "$pid" 2>/dev/null
+    rm -f "$fifo"
+    [ $rc -eq 0 ]
+}
+
+gui_check() {
+    local res
+    [ -n "$(job_apps)" ] || { gui_error "The job is empty. Search for apps first."; return; }
+    res=$(mktemp "$WORK_PARENT/$PROG-res.XXXXXX")
+    if run_with_progress "Checking dependencies" "$res" __check; then
+        if [ -s "$res" ]; then
+            awk -F'|' -v w="$WARN_BACK" -v e="$FAIL_BACK" -v h="$HL_BACK" '{
+                for (i = 1; i <= 6; i++) print ($i == "" ? "-" : $i)
+                b = ($2 == "app") ? h : ($2 == "upgrade") ? w : ($2 == "conflict" || $2 == "error") ? e : ""
+                print b; print (b ? "#ffffff" : "") }' "$res" |
+            y --list --no-markup --width=1000 --height=600 --search-column=3 \
+                --text="What each module will contain, compared with ${BASE:-this running system}. Orange replaces a base package, red is a problem." \
+                --column="App" --column="Role" --column="Package" --column="Version" --column="Installed:SZ" --column="Note" \
+                --column="@back@" --column="@fore@" --button="Close:0" >/dev/null
+        else
+            gui_error "The dependency check failed. Try it in a terminal: $PROG --cli --check $(job_apps | paste -sd' ')"
+        fi
+    fi
+    rm -f "$res"
+}
+
+gui_build() {
+    local res
+    [ -n "$(job_apps)" ] || { gui_error "The job is empty. Search for apps first."; return; }
+    check_out_writable || { gui_error "Cannot write to $OUT_DIR. Pick another folder in Settings, or start $PROG with sudo."; return; }
+    res=$(mktemp "$WORK_PARENT/$PROG-res.XXXXXX")
+    if run_with_progress "$(esc "Building $(job_apps | wc -l) apps in $OUT_DIR")" "$res" __build; then
+        if [ -s "$res" ]; then
+            awk -F'|' -v w="$WARN_BACK" -v e="$FAIL_BACK" -v h="$HL_BACK" '{
+                for (i = 1; i <= 5; i++) print ($i == "" ? "-" : $i)
+                print ($1 == "OK" ? h : $1 == "FAILED" ? e : w); print "#ffffff" }' "$res" |
+            y --list --no-markup --width=960 --height=460 --search-column=2 \
+                --text="$(grep -c '\.squashfs|' "$res") modules in $OUT_DIR. Copy them to /live next to filesystem.squashfs and reboot." \
+                --column="Status" --column="Module" --column="Size:SZ" --column="Packages:NUM" --column="Notes" \
+                --column="@back@" --column="@fore@" \
+                --button="Open folder:2" --button="Close:0" >/dev/null
+            [ $? -eq 2 ] && (xdg-open "$OUT_DIR" >/dev/null 2>&1 &)
+        else
+            gui_error "The build stopped before producing anything. Try it in a terminal: $PROG --cli -o '$OUT_DIR' $(job_apps | paste -sd' ')"
+        fi
+    fi
+    rm -f "$res"
+}
+
+gui_update() {
+    local as=()
+    [ "$(id -u)" -eq 0 ] || as=(pkexec)
+    "${as[@]}" apt-get update 2>&1 | sed -u 's/^/#/' |
+        y --progress --pulsate --width=640 --height=320 --text="Updating the apt package index" \
+            --enable-log="Log" --log-expanded --auto-close --button="Hide:0"
+    rm -f "$INDEX"; build_index
+}
+
+gui_main() {
+    need_tools yad apt-get apt-cache dpkg-deb mksquashfs unsquashfs
+    [ "$(id -u)" -eq 0 ] || need_tools fakeroot
+    [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || die "no display - use: $PROG --cli --help"
+    if [ ! -s "$INDEX" ]; then
+        (build_index) 2>/dev/null | y --progress --pulsate --auto-close --no-buttons --width=360 --text="Indexing packages"
+    fi
+    build_index
+    [ -n "$(job_apps)" ] || gui_search
+    local out rc text
+    while :; do
+        text="Save in:  $OUT_DIR
+Target:  ${BASE:-this running system}
+Packing:  ${MODE_TEXT[$MODE]}, ${COMP_TEXT[$COMP]}"
+        out=$(job_apps | awk -F'|' '
+                P == 1 {o[++n] = $1; j[$1] = n; next}
+                $1 in j   {r[$1] = $0}
+                END { for (k = 1; k <= n; k++) {
+                        if (split(r[o[k]], c, "|") < 7) split(o[k] "|-|-|0|0||not in the package index", c, "|")
+                        print "TRUE"; print c[1]; print c[2]; print c[3]; print c[4]; print c[5]; print (c[7] == "" ? "-" : c[7]) } }' P=1 - P=2 "$INDEX" |
+            y --list --checklist --no-markup --width=1080 --height=560 --separator='|' --search-column=2 --print-column=2 \
+                --text="$text" \
+                --column="" --column="Package" --column="Version" --column="Section" \
+                --column="Download:SZ" --column="Installed:SZ" --column="Description" \
+                --expand-column=7 \
+                --dclick-action="'$SELF' __details" \
+                --button="Quit:1" --button="Update index:16" --button="Settings:12" --button="Paste names:18" \
+                --button="Search apps:10" --button="Check dependencies:14" --button="Build ticked:0")
+        rc=$?
+        case $rc in
+            0|10|12|14|16|18)      # rows the user unticked leave the job
+                cut -d'|' -f1 <<< "$out" | awk NF > "$JOB.new" 2>/dev/null && mv "$JOB.new" "$JOB" ;;
+        esac
+        case $rc in
+            0)  gui_build ;;
+            10) gui_search ;;
+            12) gui_settings ;;
+            14) gui_check ;;
+            16) gui_update ;;
+            18) gui_paste ;;
+            *)  return 0 ;;
+        esac
+    done
+}
+
+# =============================================================================
+#  COMMAND LINE
+# =============================================================================
+usage() {
+    cat <<EOF
+$PROG $VERSION - pack Debian/Ubuntu apps as .squashfs modules for live-boot
+
+  $PROG                             start the GUI
+  $PROG --cli [options] APP...      build modules in the terminal
+  $PROG --cli --check APP...        show what would be packed, build nothing
+  $PROG --search WORDS              search the package index
+
+Options for --cli:
+  -o, --output DIR      where to save the modules        [$OUT_DIR]
+  -b, --base FILE       target filesystem.squashfs or dpkg status file
+                        (default: this running system)
+  -m, --mode MODE       bundle    one file per app, dependencies inside
+                        shared    common dependencies in one shared file
+                        separate  one file per package
+                        none      app only                [$MODE]
+  -c, --comp xz|zstd    compression                       [$COMP]
+  -f, --from FILE       read app names from FILE, one per line
+      --recommends      include recommended packages
+      --no-postinst     do not run setup scripts at boot
+      --tmp DIR         temp folder                       [$WORK_PARENT]
+EOF
+}
+
+cli_progress() {
+    local line pct=0
+    while IFS= read -r line; do
+        case $line in
+            '#'*) printf '[%3s%%] %s\n' "$pct" "${line#\#}" ;;
+            *[!0-9]*|'') printf '%s\n' "$line" ;;
+            *) pct=$line ;;
+        esac
+    done
+}
+
+# app|role|package|version|installed bytes|note
+check_rows() {
+    local app
+    for app in "$@"; do
+        if [ -s "$WORK/plan/$app.err" ]; then
+            printf '%s|error|%s||0|%s\n' "$app" "$app" "$(tr '|' '/' < "$WORK/plan/$app.err")"
+        else
+            awk -F'|' -v app="$app" -v notes="$(plan_notes "$app")" '
+                P == 1 {s[$1] = $5; next}
+                { r = $1; n = ""
+                  if (r == "app") n = notes
+                  if (r == "upgrade") n = "base has " $3
+                  if (r == "remove") { r = "conflict"; n = "base has " $3 ", cannot be removed by a module" }
+                  print app "|" r "|" $2 "|" $4 "|" s[$2]+0 "|" n }' P=1 "$INDEX" P=2 "$WORK/plan/$app"
+        fi
+    done
+}
+
+cli_main() {
+    local apps=() check=no a from
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -o|--output|-b|--base|-m|--mode|-c|--comp|-f|--from|--tmp) [ $# -ge 2 ] || die "$1 needs a value" ;;
+        esac
+        case $1 in
+            -o|--output) OUT_DIR=$2; shift ;;
+            -b|--base)   BASE=$2; shift ;;
+            -m|--mode)   MODE=$2; shift ;;
+            -c|--comp)   COMP=$2; shift ;;
+            -f|--from)   [ -r "$2" ] || die "cannot read $2"
+                         mapfile -t from < <(sed 's/#.*//' "$2" | tr ' ,\t' '\n\n\n' | awk NF)
+                         apps+=("${from[@]}"); shift ;;
+            --tmp)       WORK_PARENT=$2; shift ;;
+            --recommends) RECOMMENDS=yes ;;
+            --no-postinst) POSTINST=no ;;
+            --check)     check=yes ;;
+            -h|--help)   usage; exit 0 ;;
+            -*)          die "unknown option $1 (see --help)" ;;
+            *)           apps+=("$1") ;;
+        esac
+        shift
+    done
+    [[ $MODE =~ ^(bundle|shared|separate|none)$ ]] || die "unknown mode: $MODE"
+    [[ $COMP =~ ^(xz|zstd)$ ]] || die "unknown compression: $COMP"
+    [ ${#apps[@]} -gt 0 ] || { usage; exit 2; }
+    mapfile -t apps < <(printf '%s\n' "${apps[@]}" | awk '!s[$0]++')
+    for a in "${apps[@]}"; do valid_pkg "$a" || die "not a valid package name: $a"; done
+    need_tools apt-get apt-cache dpkg-deb mksquashfs unsquashfs
+    [ "$(id -u)" -eq 0 ] || need_tools fakeroot
+    build_index
+    make_work
+    if [ $check = yes ]; then
+        prepare_base | cli_progress >&2
+        prepare_base >/dev/null
+        resolve_all 0 100 "${apps[@]}" >/dev/null
+        check_rows "${apps[@]}" | awk -F'|' '
+            $1 != last { print (NR > 1 ? "\n" : "") $1; last = $1 }
+            { printf "  %-9s %-36s %-30s %8.1f MB  %s\n", $2, $3, $4, $5 / 1048576, $6; t += $5 }
+            END { printf "\nTotal installed size (duplicates counted): %.1f MB\n", t / 1048576 }'
+        ! compgen -G "$WORK/plan/*.err" >/dev/null
+        return
+    fi
+    check_out_writable || die "cannot write to $OUT_DIR"
+    OUT_DIR=$(readlink -f "$OUT_DIR")
+    local rc=0
+    build_job "${apps[@]}" > >(cli_progress) || rc=1
+    sleep 0.2; echo
+    awk -F'|' '{printf "%-8s %-36s %9.1f MB  %3d pkgs  %s\n", $1, $2, $3 / 1048576, $4, $5}' "$WORK/results"
+    return $rc
+}
+
+# =============================================================================
+[ "$(id -u)" -ne 0 ] || case ":$PATH:" in *:/usr/sbin:*) ;; *) PATH=$PATH:/usr/sbin:/sbin ;; esac
+
+case ${1:-} in
+    __pack)    shift; pack "$@"; exit ;;
+    __details) shift; gui_details "$@"; exit ;;
+esac
+load_conf
+case ${1:-} in
+    '')        gui_main ;;
+    --cli)     shift; cli_main "$@" ;;
+    --search)  shift; build_index
+               search_index "$*" all All desc | awk -F'|' '{printf "%-32s %-26s %-12s %7.1f MB  %s\n", $1, $2, $3, $5 / 1048576, $7}' ;;
+    __check)   build_index; make_work; mapfile -t apps < <(job_apps)
+               prepare_base; resolve_all 0 99 "${apps[@]}"
+               check_rows "${apps[@]}" > "$2"; step 100 "Done" ;;
+    __build)   build_index; make_work; mapfile -t apps < <(job_apps)
+               build_job "${apps[@]}"; cp "$WORK/results" "$2" ;;
+    -h|--help) usage ;;
+    -V|--version) echo "$PROG $VERSION" ;;
+    *)         die "unknown option $1 (see --help)" ;;
+esac
