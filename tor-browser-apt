@@ -1,0 +1,94 @@
+#!/bin/bash
+sudo rm -f /tmp/tor-dl.sh
+cat > /tmp/tor-dl.sh << 'TOR-SCRIPT'
+#!/bin/bash
+set -e
+
+# Check if running as root/sudo
+if [ "$EUID" -ne 0 ]; then
+    echo "Please run this script with sudo or as root."
+    exit 1
+fi
+
+echo "=== Step 1: Install apt-transport-https ==="
+apt install -y apt-transport-https
+
+echo "=== Step 2: Detect distribution codename ==="
+if command -v lsb_release &>/dev/null; then
+    DISTRIBUTION=$(lsb_release -c -s)
+else
+    DISTRIBUTION=$(. /etc/os-release && echo "$VERSION_CODENAME")
+fi
+echo "Detected distribution: $DISTRIBUTION"
+
+echo "=== Step 3: Install GnuPG ==="
+apt install -y gnupg
+
+echo "=== Step 4: Add Tor Project GPG key ==="
+wget -qO- https://deb.torproject.org/torproject.org/A3C4F0F979CAA22CDBA8F512EE8CBC9E886DDD89.asc \
+    | gpg --dearmor \
+    | tee /usr/share/keyrings/deb.torproject.org-keyring.gpg >/dev/null
+
+echo "=== Step 5: Create tor.sources file ==="
+cat > /etc/apt/sources.list.d/tor.sources <<EOF
+Types: deb deb-src
+URIs: https://deb.torproject.org/torproject.org/
+Suites: $DISTRIBUTION
+Components: main
+Signed-By: /usr/share/keyrings/deb.torproject.org-keyring.gpg
+EOF
+
+echo "=== Step 6: Update and install tor ==="
+apt update
+apt install -y tor deb.torproject.org-keyring
+
+echo "=== Step 7: Download torbrowser-launcher .deb to /tmp ==="
+# Try to get the latest version from Debian/Ubuntu repos
+TB_LAUNCHER_URL="https://deb.torproject.org/torproject.org/pool/main/t/torbrowser-launcher/"
+echo "Fetching torbrowser-launcher package list..."
+LATEST_DEB=$(wget -qO- "$TB_LAUNCHER_URL" \
+    | grep -oP 'torbrowser-launcher_[^"]+_amd64\.deb' \
+    | sort -V | tail -n 1)
+
+if [ -z "$LATEST_DEB" ]; then
+    echo "Could not determine latest torbrowser-launcher .deb. Trying apt download..."
+    cd /tmp
+    apt download torbrowser-launcher || {
+        echo "Failed to download torbrowser-launcher."
+        exit 1
+    }
+    DEB_FILE=$(ls -t /tmp/torbrowser-launcher_*.deb 2>/dev/null | head -n 1)
+else
+    echo "Downloading $LATEST_DEB ..."
+    wget -O "/tmp/$LATEST_DEB" "${TB_LAUNCHER_URL}${LATEST_DEB}"
+    DEB_FILE="/tmp/$LATEST_DEB"
+fi
+
+if [ -n "$DEB_FILE" ] && [ -f "$DEB_FILE" ]; then
+    echo "Downloaded: $DEB_FILE"
+else
+    echo "Download failed."
+    exit 1
+fi
+
+echo "=== Step 8: Prompt to install torbrowser-launcher ==="
+read -rp "Do you wish to install torbrowser-launcher now? [y/N]: " ANSWER
+case "$ANSWER" in
+    [yY][eE][sS]|[yY])
+        echo "Installing $DEB_FILE ..."
+        apt install -y "$DEB_FILE"
+        echo "torbrowser-launcher installed."
+        ;;
+    *)
+        echo "Skipping installation. The .deb is available at: $DEB_FILE"
+        ;;
+esac
+
+echo "=== Done ==="
+
+TOR-SCRIPT
+
+clear
+
+sudo bash /tmp/tor-dl.sh
+
